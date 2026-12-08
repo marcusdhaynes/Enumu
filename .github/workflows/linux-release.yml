@@ -1,0 +1,222 @@
+name: Publish qualified Enumu Linux installer
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths: ['.github/workflows/linux-release.yml', 'package-lock.json', 'src-tauri/Cargo.lock']
+permissions:
+  contents: read
+concurrency:
+  group: enumu-linux-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'marcusdhaynes/Enumu' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    env:
+      QUALIFIED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      VITE_BUILD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.QUALIFIED_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+      - name: Verify the candidate source and release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$QUALIFIED_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            git merge-base --is-ancestor "$QUALIFIED_SHA" refs/remotes/origin/main
+            [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          fi
+          node --input-type=module - <<'JS'
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          const npm = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const config = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8'));
+          const cargo = fs.readFileSync('src-tauri/Cargo.toml', 'utf8');
+          const pkg = cargo.split('[package]')[1]?.split('\n[')[0];
+          const version = npm.version;
+          assert.match(version, /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/);
+          if (process.env.GITHUB_EVENT_NAME === 'push') {
+            assert.equal(process.env.GITHUB_REF_NAME, 'v' + version, 'release tag version');
+          }
+          assert.equal(config.version, version, 'Tauri config version');
+          assert.equal(pkg?.match(/^version\s*=\s*"([^"]+)"/m)?.[1], version, 'Rust package version');
+          assert.equal(config.identifier, 'com.somniel.enumu', 'App identity');
+          fs.appendFileSync(process.env.GITHUB_ENV, 'PACKAGE_VERSION=' + version + '\n');
+          JS
+      - name: Install Debian build and display dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev xvfb xauth xdotool imagemagick tesseract-ocr
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Install only reviewed npm dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          git ls-files --error-unmatch package-lock.json src-tauri/Cargo.lock
+          test "$(npm --version)" = 10.9.9
+          npm ci --no-audit --no-fund
+          cargo metadata --locked --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml >/dev/null
+          git diff --exit-code -- package-lock.json src-tauri/Cargo.lock
+      - run: npm run check
+      - run: npm run tauri icon src-tauri/icons/icon.svg
+      - run: npm run tauri build -- --bundles deb -- --locked
+      - run: git diff --exit-code -- package-lock.json src-tauri/Cargo.lock
+      - name: Install and render the exact release candidate
+        id: installed-smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$PACKAGE_VERSION"
+          deb="src-tauri/target/release/bundle/deb/Enumu_${version}_amd64.deb"
+          test -s "$deb"
+          test "$(dpkg-deb -f "$deb" Package)" = enumu
+          test "$(dpkg-deb -f "$deb" Version)" = "$version"
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          sudo apt-get install -y "./$deb"
+          mkdir -p smoke-ui
+          xvfb-run -a -s '-screen 0 1280x900x24' dbus-run-session -- bash -euo pipefail <<'SMOKE'
+          export XDG_DATA_HOME="$(mktemp -d)"
+          export XDG_CONFIG_HOME="$(mktemp -d)"
+          export XDG_CACHE_HOME="$(mktemp -d)"
+          # Match Xvfb's supported software graphics; do not turn off the WebKit sandbox.
+          export WEBKIT_DISABLE_DMABUF_RENDERER=1 LIBGL_ALWAYS_SOFTWARE=1
+          has_workspace_markers() {
+            grep -Eqi 'rename[[:space:]]+rules' <<<"$1" &&
+              grep -Eqi 'desktop[[:space:]]+workspace|native[[:space:]]+file[[:space:]]+operations' <<<"$1"
+          }
+          is_rendered() {
+            local colors words mode pass
+            colors="$(identify -format '%k' "$1")" || return 1
+            [[ "$colors" =~ ^[0-9]+$ ]] && (( colors >= 64 )) || return 1
+            # Normalize the dark UI and enlarge its small labels for Ubuntu 22.04's OCR.
+            convert "$1" -colorspace Gray -negate -auto-level -resize 210% -sharpen 0x0.6 smoke-ui/ocr-input.png || return 1
+            words=''
+            : > smoke-ui/ocr-diagnostics.txt
+            for mode in 6 11 3; do
+              if pass="$(tesseract smoke-ui/ocr-input.png stdout -l eng --psm "$mode" 2>>smoke-ui/ocr-diagnostics.txt)"; then
+                words+="${pass}"$'\n'
+                if has_workspace_markers "$words"; then
+                  printf 'Rendered client colors: %s\n%s\n' "$colors" "$words" > smoke-ui/ocr-markers.txt
+                  return 0
+                fi
+              fi
+            done
+            printf 'Rendered client colors: %s\n%s\n' "$colors" "$words" > smoke-ui/ocr-markers.txt
+            return 1
+          }
+          convert -size 1040x760 xc:'#f5f5f5' smoke-ui/blank-control.png
+          if is_rendered smoke-ui/blank-control.png; then
+            echo "::error::Expected the render detector to reject the blank control"
+            exit 1
+          fi
+          enumu >/tmp/enumu-package-launch.log 2>&1 &
+          app_pid=$!
+          cleanup() {
+            kill "$app_pid" 2>/dev/null || true
+            wait "$app_pid" 2>/dev/null || true
+            cat /tmp/enumu-package-launch.log
+          }
+          trap cleanup EXIT
+          win="$(timeout 30s xdotool search --sync --onlyvisible --name '^Enumu$' | head -n 1)"
+          rendered=false
+          for attempt in $(seq 1 20); do
+            kill -0 "$app_pid"
+            if import -window "$win" smoke-ui/installed-enumu.png && is_rendered smoke-ui/installed-enumu.png; then
+              rendered=true
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$rendered" != true ]]; then
+            cat smoke-ui/ocr-diagnostics.txt smoke-ui/ocr-markers.txt 2>/dev/null || true
+            echo "::error::Enumu window appeared but the screenshot did not verify the native workspace"
+            exit 1
+          fi
+          echo "Installed Enumu rendered the native workspace and Rename Rules; blank control rejected."
+          SMOKE
+          mkdir release
+          cp "$deb" release/
+          (cd release && sha256sum "$(basename "$deb")" > SHA256SUMS.txt)
+          {
+            printf 'Tag: %s\nCommit: %s\nRun: %s/%s/actions/runs/%s\n' \
+              "$GITHUB_REF_NAME" "$QUALIFIED_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf 'Qualifier: Ubuntu 22.04 x86_64, Debian package installed and native workspace rendered\n'
+            rustc --version
+            node --version
+            npm --version
+            sha256sum package-lock.json src-tauri/Cargo.lock
+          } > release/BUILD-PROVENANCE.txt
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.installed-smoke.outcome != 'skipped'
+        with:
+          name: enumu-linux-synthetic-render-evidence
+          path: smoke-ui/
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enumu-linux-qualified-release
+          path: release/
+          if-no-files-found: error
+  publish:
+    if: github.repository == 'marcusdhaynes/Enumu' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: qualify
+    runs-on: ubuntu-22.04
+    timeout-minutes: 7
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: enumu-linux-qualified-release
+          path: release
+      - name: Verify staged bytes before making the release public
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          cd release
+          version="${GITHUB_REF_NAME#v}"
+          deb="Enumu_${version}_amd64.deb"
+          test -s "$deb"
+          test -s BUILD-PROVENANCE.txt
+          sha256sum --check --strict SHA256SUMS.txt
+          # List by tag with the workflow token: the Get-by-tag API can omit drafts.
+          releases="/tmp/enumu-releases.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$releases"
+          if jq -e --arg tag "$GITHUB_REF_NAME" 'flatten | any(.tag_name == $tag)' "$releases" >/dev/null; then
+            echo "::error::A release or draft already exists for the tag; refusing to replace it."
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" "$deb" SHA256SUMS.txt BUILD-PROVENANCE.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false \
+            --title "Enumu $version (Linux x64)" \
+            --notes "Debian package installed and native workspace rendered on Ubuntu 22.04 x86_64. No other platform installers are included. SHA256SUMS.txt is an integrity checksum, not a code-signing certificate."
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$releases"
+          release_id="$(jq -er --arg tag "$GITHUB_REF_NAME" 'flatten | map(select(.tag_name == $tag and .draft)) | if length == 1 then .[0].id else error("expected one matching draft") end' "$releases")"
+          assets="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100")"
+          jq -e 'flatten | length == 3' <<<"$assets" >/dev/null
+          remote="$(mktemp -d)"
+          for file in "$deb" SHA256SUMS.txt BUILD-PROVENANCE.txt; do
+            asset_id="$(jq -er --arg name "$file" 'flatten | map(select(.name == $name and .state == "uploaded")) | if length == 1 then .[0].id else error("expected one matching uploaded asset") end' <<<"$assets")"
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > "$remote/$file"
+            cmp "$file" "$remote/$file"
+          done
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false -f make_latest=true \
+            --jq '{tag: .tag_name, draft: .draft, url: .html_url}'
