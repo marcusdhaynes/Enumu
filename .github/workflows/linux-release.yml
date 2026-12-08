@@ -118,16 +118,26 @@ jobs:
           test -s "$deb"
           test -s BUILD-PROVENANCE.txt
           sha256sum --check --strict SHA256SUMS.txt
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::A release already exists for the tag; refusing to replace its assets."
+          # List by tag with the workflow token: the Get-by-tag API can omit drafts.
+          releases="/tmp/enumu-releases.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$releases"
+          if jq -e --arg tag "$GITHUB_REF_NAME" 'flatten | any(.tag_name == $tag)' "$releases" >/dev/null; then
+            echo "::error::A release or draft already exists for the tag; refusing to replace it."
             exit 1
           fi
           gh release create "$GITHUB_REF_NAME" "$deb" SHA256SUMS.txt BUILD-PROVENANCE.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false \
             --title "Enumu $version (Linux x64)" \
             --notes "Debian package installed and launched on Ubuntu 22.04 x86_64. No other platform installers are included. SHA256SUMS.txt is an integrity checksum, not a code-signing certificate."
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$releases"
+          release_id="$(jq -er --arg tag "$GITHUB_REF_NAME" 'flatten | map(select(.tag_name == $tag and .draft)) | if length == 1 then .[0].id else error("expected one matching draft") end' "$releases")"
+          assets="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100")"
+          jq -e 'flatten | length == 3' <<<"$assets" >/dev/null
           remote="$(mktemp -d)"
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$remote" \
-            --pattern "$deb" --pattern SHA256SUMS.txt --pattern BUILD-PROVENANCE.txt
-          for file in "$deb" SHA256SUMS.txt BUILD-PROVENANCE.txt; do cmp "$file" "$remote/$file"; done
-          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          for file in "$deb" SHA256SUMS.txt BUILD-PROVENANCE.txt; do
+            asset_id="$(jq -er --arg name "$file" 'flatten | map(select(.name == $name and .state == "uploaded")) | if length == 1 then .[0].id else error("expected one matching uploaded asset") end' <<<"$assets")"
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > "$remote/$file"
+            cmp "$file" "$remote/$file"
+          done
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false -f make_latest=true \
+            --jq '{tag: .tag_name, draft: .draft, url: .html_url}'
