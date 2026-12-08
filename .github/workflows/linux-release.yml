@@ -47,7 +47,16 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - run: npm install --no-audit --no-fund
+      - name: Install only reviewed npm dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git ls-files --error-unmatch package-lock.json >/dev/null 2>&1; then
+            echo "::error::No tracked package-lock.json. Review and commit an npm lockfile on main before creating a release tag; this workflow will not generate or change it."
+            exit 1
+          fi
+          npm ci --no-audit --no-fund
+          git diff --exit-code -- package-lock.json
       - run: npm run check
       - run: npm run tauri icon src-tauri/icons/icon.svg
       - run: npm run tauri build -- --bundles deb
