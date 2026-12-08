@@ -7,17 +7,18 @@ env:
   VITE_BUILD_SHA: ${{ github.sha }}
 permissions:
   contents: read
-  pages: write
-  id-token: write
 concurrency:
   group: pages
   cancel-in-progress: true
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+    outputs:
+      artifact_name: ${{ steps.artifact-name.outputs.name }}
+      artifact_id: ${{ steps.upload.outputs.artifact_id }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -31,8 +32,62 @@ jobs:
       - uses: actions/configure-pages@v5
         with:
           enablement: true
-      - uses: actions/upload-pages-artifact@v3
+      - name: Name the artifact for this build attempt
+        id: artifact-name
+        shell: bash
+        run: printf 'name=github-pages-%s-%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-pages-artifact@v3
         with:
+          name: ${{ steps.artifact-name.outputs.name }}
           path: dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Wait for the exact Pages artifact to be listed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_NAME" =~ ^github-pages-$GITHUB_RUN_ID-[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+
+          # A failed-only deploy retry must use the successful build's outputs,
+          # not compute the artifact from the deploy's newer attempt number.
+          for attempt in $(seq 1 8); do
+            if data="$(timeout 8s gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" -f name="$ARTIFACT_NAME" -f per_page=100)"; then
+              jq -e '.artifacts | type == "array"' <<<"$data" >/dev/null
+              matches="$(jq -r --arg name "$ARTIFACT_NAME" '[.artifacts[] | select(.name == $name)] | length' <<<"$data")"
+              if [[ "$matches" == 1 ]]; then
+                if jq -e --arg name "$ARTIFACT_NAME" --arg id "$ARTIFACT_ID" \
+                  'any(.artifacts[]; .name == $name and (.id|tostring) == $id and .expired == false)' <<<"$data" >/dev/null; then
+                  echo "Pages can see the exact artifact from this build."
+                  exit 0
+                fi
+                echo "::error::The Pages artifact ID differs from the build output or the artifact is expired."
+                exit 1
+              elif [[ "$matches" != 0 ]]; then
+                echo "::error::More than one Pages artifact has this build's unique name; refusing to deploy."
+                exit 1
+              fi
+            fi
+            if [[ "$attempt" -lt 8 ]]; then sleep 5; fi
+          done
+          echo "::error::The exact Pages artifact did not become available. Rerun the full workflow if the build artifact is unavailable."
+          exit 1
       - id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ needs.build.outputs.artifact_name }}
