@@ -1,7 +1,7 @@
 name: Build Enumu
 on:
   push:
-    branches: [main]
+    branches: [main, somniel/enumu-package-qualification]
   pull_request:
   workflow_dispatch:
 env:
@@ -55,12 +55,33 @@ jobs:
       - name: Generate platform icons
         run: npm run tauri icon src-tauri/icons/icon.svg
       - run: npm run tauri build
-      - uses: actions/upload-artifact@v4
-        with:
-          name: enumu-${{ matrix.platform }}
+      - name: Install and launch the Linux Debian package
+        if: matrix.platform == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y xvfb xauth xdotool
+          shopt -s nullglob
+          debs=(src-tauri/target/release/bundle/deb/*.deb)
+          test "${#debs[@]}" -eq 1
+          dpkg-deb --info "${debs[0]}"
+          sudo apt-get install -y "./${debs[0]}"
+          xvfb-run -a dbus-run-session -- bash -euo pipefail <<'SMOKE'
+          export XDG_DATA_HOME="$(mktemp -d)"
+          export XDG_CONFIG_HOME="$(mktemp -d)"
+          export XDG_CACHE_HOME="$(mktemp -d)"
+          enumu >/tmp/enumu-package-launch.log 2>&1 &
+          app_pid=$!
+          cleanup() {
+            kill "$app_pid" 2>/dev/null || true
+            wait "$app_pid" 2>/dev/null || true
+            cat /tmp/enumu-package-launch.log
+          }
+          trap cleanup EXIT
+          timeout 30s xdotool search --sync --onlyvisible --name '^Enumu
           path: |
             src-tauri/target/release/bundle/**
-          if-no-files-found: warn
+          if-no-files-found: error
   android:
     name: Android
     runs-on: ubuntu-latest
@@ -86,7 +107,7 @@ jobs:
         with:
           name: enumu-Android
           path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error
   ios:
     name: iOS (unsigned)
     runs-on: macos-latest
@@ -112,4 +133,249 @@ jobs:
         with:
           name: enumu-iOS
           path: src-tauri/gen/apple/build/**
-          if-no-files-found: warn
+          if-no-files-found: error
+
+          kill -0 "$app_pid"
+          SMOKE
+      - name: Record desktop installer integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd src-tauri/target/release/bundle
+          case "${{ matrix.platform }}" in
+            Windows) pattern='\.(msi|exe)
+          path: |
+            src-tauri/target/release/bundle/**
+          if-no-files-found: error
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm install
+      - name: Generate platform icons
+        run: npm run tauri icon src-tauri/icons/icon.svg
+      - name: Prepare Android project
+        run: npm run tauri android init -- --ci
+      - name: Build Android APK
+        run: npm run tauri android build -- --apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enumu-Android
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+  ios:
+    name: iOS (unsigned)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm install
+      - name: Generate platform icons
+        run: npm run tauri icon src-tauri/icons/icon.svg
+      - name: Prepare iOS project
+        run: npm run tauri ios init -- --ci
+      - name: Build iOS simulator
+        run: npm run tauri ios build -- --target aarch64-sim --ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enumu-iOS
+          path: src-tauri/gen/apple/build/**
+          if-no-files-found: error
+ ;;
+            macOS) pattern='\.dmg
+          path: |
+            src-tauri/target/release/bundle/**
+          if-no-files-found: error
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm install
+      - name: Generate platform icons
+        run: npm run tauri icon src-tauri/icons/icon.svg
+      - name: Prepare Android project
+        run: npm run tauri android init -- --ci
+      - name: Build Android APK
+        run: npm run tauri android build -- --apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enumu-Android
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+  ios:
+    name: iOS (unsigned)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm install
+      - name: Generate platform icons
+        run: npm run tauri icon src-tauri/icons/icon.svg
+      - name: Prepare iOS project
+        run: npm run tauri ios init -- --ci
+      - name: Build iOS simulator
+        run: npm run tauri ios build -- --target aarch64-sim --ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enumu-iOS
+          path: src-tauri/gen/apple/build/**
+          if-no-files-found: error
+ ;;
+            Linux) pattern='\.(deb|AppImage|rpm)
+          path: |
+            src-tauri/target/release/bundle/**
+          if-no-files-found: error
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm install
+      - name: Generate platform icons
+        run: npm run tauri icon src-tauri/icons/icon.svg
+      - name: Prepare Android project
+        run: npm run tauri android init -- --ci
+      - name: Build Android APK
+        run: npm run tauri android build -- --apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enumu-Android
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+  ios:
+    name: iOS (unsigned)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm install
+      - name: Generate platform icons
+        run: npm run tauri icon src-tauri/icons/icon.svg
+      - name: Prepare iOS project
+        run: npm run tauri ios init -- --ci
+      - name: Build iOS simulator
+        run: npm run tauri ios build -- --target aarch64-sim --ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enumu-iOS
+          path: src-tauri/gen/apple/build/**
+          if-no-files-found: error
+ ;;
+            *) exit 1 ;;
+          esac
+          find . -type f | grep -E "$pattern" | LC_ALL=C sort > /tmp/enumu-package-files
+          test -s /tmp/enumu-package-files
+          while IFS= read -r file; do
+            if command -v sha256sum >/dev/null; then sha256sum "$file"; else shasum -a 256 "$file"; fi
+          done < /tmp/enumu-package-files > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enumu-${{ matrix.platform }}
+          path: |
+            src-tauri/target/release/bundle/**
+          if-no-files-found: error
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm install
+      - name: Generate platform icons
+        run: npm run tauri icon src-tauri/icons/icon.svg
+      - name: Prepare Android project
+        run: npm run tauri android init -- --ci
+      - name: Build Android APK
+        run: npm run tauri android build -- --apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enumu-Android
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+  ios:
+    name: iOS (unsigned)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm install
+      - name: Generate platform icons
+        run: npm run tauri icon src-tauri/icons/icon.svg
+      - name: Prepare iOS project
+        run: npm run tauri ios init -- --ci
+      - name: Build iOS simulator
+        run: npm run tauri ios build -- --target aarch64-sim --ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enumu-iOS
+          path: src-tauri/gen/apple/build/**
+          if-no-files-found: error
