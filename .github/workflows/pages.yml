@@ -13,9 +13,6 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pages: write
     outputs:
       artifact_name: ${{ steps.artifact-name.outputs.name }}
       artifact_id: ${{ steps.upload.outputs.artifact_id }}
@@ -29,9 +26,6 @@ jobs:
       - run: npm run build
         env:
           GITHUB_PAGES: 'true'
-      - uses: actions/configure-pages@v5
-        with:
-          enablement: true
       - name: Name the artifact for this build attempt
         id: artifact-name
         shell: bash
@@ -87,6 +81,9 @@ jobs:
           done
           echo "::error::The exact Pages artifact did not become available. Rerun the full workflow if the build artifact is unavailable."
           exit 1
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
       - id: deployment
         uses: actions/deploy-pages@v4
         with:
