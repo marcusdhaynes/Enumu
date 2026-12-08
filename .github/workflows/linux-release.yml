@@ -2,8 +2,10 @@ name: Publish qualified Enumu Linux installer
 on:
   push:
     tags: ['v*']
+    branches: [main]
+    paths: ['.github/release-intents/v*.json']
   pull_request:
-    paths: ['.github/workflows/linux-release.yml', 'package-lock.json', 'src-tauri/Cargo.lock']
+    paths: ['.github/workflows/linux-release.yml', 'scripts/release-intent.mjs', 'test/release-intent.test.mjs', 'package-lock.json', 'src-tauri/Cargo.lock']
 permissions:
   contents: read
 concurrency:
@@ -13,10 +15,17 @@ jobs:
   qualify:
     if: >-
       github.repository == 'marcusdhaynes/Enumu' &&
-      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      ((github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')) ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-22.04
     timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      intent_tag: ${{ steps.intent.outputs.tag }}
+      intent_source: ${{ steps.intent.outputs.source }}
+      intent_tree: ${{ steps.intent.outputs.tree }}
     env:
       QUALIFIED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       VITE_BUILD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -29,6 +38,38 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.23.5'
+      - name: Test release intent without creating a tag
+        if: github.event_name == 'pull_request'
+        run: node --test test/release-intent.test.mjs
+      - name: Resolve the reviewed main-branch intent
+        id: intent
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          resolved="$(node scripts/release-intent.mjs)"
+          pulls="$(mktemp)"
+          detail="$(mktemp)"
+          pr=""
+          # The commit-to-PR association can take a moment to appear just after merge.
+          for attempt in $(seq 1 5); do
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls?per_page=100" > "$pulls"
+            pr="$(jq -r --arg sha "$GITHUB_SHA" 'flatten | map(select(.merge_commit_sha == $sha and .merged_at != null)) | if length == 1 then .[0].number else empty end' "$pulls")"
+            if [[ "$pr" =~ ^[1-9][0-9]*$ ]]; then break; fi
+            sleep 3
+          done
+          [[ "$pr" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" > "$detail"
+          node scripts/release-intent.mjs --verify-pr "$detail"
+          rm -f "$pulls" "$detail"
+          tag="$(jq -er .tag <<<"$resolved")"
+          source="$(jq -er .sourceSha <<<"$resolved")"
+          tree="$(jq -er .sourceTree <<<"$resolved")"
+          git checkout --detach "$source"
+          printf 'tag=%s\nsource=%s\ntree=%s\n' "$tag" "$source" "$tree" >> "$GITHUB_OUTPUT"
+          printf 'QUALIFIED_SHA=%s\nVITE_BUILD_SHA=%s\nINTENT_TAG=%s\nINTENT_TREE=%s\n' "$source" "$source" "$tag" "$tree" >> "$GITHUB_ENV"
       - name: Verify the candidate source and release version
         shell: bash
         run: |
@@ -36,7 +77,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$QUALIFIED_SHA"
           if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
             git merge-base --is-ancestor "$QUALIFIED_SHA" refs/remotes/origin/main
-            [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            [[ "${INTENT_TAG:-$GITHUB_REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           fi
           node --input-type=module - <<'JS'
           import fs from 'node:fs';
@@ -48,7 +89,7 @@ jobs:
           const version = npm.version;
           assert.match(version, /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/);
           if (process.env.GITHUB_EVENT_NAME === 'push') {
-            assert.equal(process.env.GITHUB_REF_NAME, 'v' + version, 'release tag version');
+            assert.equal(process.env.INTENT_TAG || process.env.GITHUB_REF_NAME, 'v' + version, 'release tag version');
           }
           assert.equal(config.version, version, 'Tauri config version');
           assert.equal(pkg?.match(/^version\s*=\s*"([^"]+)"/m)?.[1], version, 'Rust package version');
@@ -154,7 +195,8 @@ jobs:
           (cd release && sha256sum "$(basename "$deb")" > SHA256SUMS.txt)
           {
             printf 'Tag: %s\nCommit: %s\nRun: %s/%s/actions/runs/%s\n' \
-              "$GITHUB_REF_NAME" "$QUALIFIED_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+              "${INTENT_TAG:-$GITHUB_REF_NAME}" "$QUALIFIED_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            if [[ -n "${INTENT_TAG:-}" ]]; then printf 'Source tree: %s\n' "$INTENT_TREE"; fi
             printf 'Qualifier: Ubuntu 22.04 x86_64, Debian package installed and native workspace rendered\n'
             rustc --version
             node --version
@@ -173,7 +215,10 @@ jobs:
           path: release/
           if-no-files-found: error
   publish:
-    if: github.repository == 'marcusdhaynes/Enumu' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      github.repository == 'marcusdhaynes/Enumu' && github.event_name == 'push' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+      (github.ref == 'refs/heads/main' && needs.qualify.outputs.intent_tag != ''))
     needs: qualify
     runs-on: ubuntu-22.04
     timeout-minutes: 7
@@ -188,28 +233,58 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          INTENT_TAG: ${{ needs.qualify.outputs.intent_tag }}
+          INTENT_SOURCE: ${{ needs.qualify.outputs.intent_source }}
+          INTENT_TREE: ${{ needs.qualify.outputs.intent_tree }}
+          EVENT_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          tag="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+            test "$GITHUB_REPOSITORY" = marcusdhaynes/Enumu
+            test "$GITHUB_EVENT_NAME" = push
+            [[ "$INTENT_SOURCE" =~ ^[a-f0-9]{40}$ ]]
+            [[ "$INTENT_TREE" =~ ^[a-f0-9]{40}$ ]]
+            test "$INTENT_SOURCE" = "$EVENT_BEFORE"
+            tag="$INTENT_TAG"
+          fi
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           cd release
-          version="${GITHUB_REF_NAME#v}"
+          version="${tag#v}"
           deb="Enumu_${version}_amd64.deb"
           test -s "$deb"
           test -s BUILD-PROVENANCE.txt
           sha256sum --check --strict SHA256SUMS.txt
+          if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+            test "$(cat SHA256SUMS.txt)" = "$(sha256sum "$deb")"
+            grep -Fxq "Tag: $tag" BUILD-PROVENANCE.txt
+            grep -Fxq "Commit: $INTENT_SOURCE" BUILD-PROVENANCE.txt
+            grep -Fxq "Source tree: $INTENT_TREE" BUILD-PROVENANCE.txt
+            gh api "repos/$GITHUB_REPOSITORY/git/commits/$INTENT_SOURCE" |
+              jq -e --arg sha "$INTENT_SOURCE" --arg tree "$INTENT_TREE" '.sha == $sha and .tree.sha == $tree' >/dev/null
+          fi
           # List by tag with the workflow token: the Get-by-tag API can omit drafts.
-          releases="/tmp/enumu-releases.json"
+          releases="$(mktemp)"
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$releases"
-          if jq -e --arg tag "$GITHUB_REF_NAME" 'flatten | any(.tag_name == $tag)' "$releases" >/dev/null; then
+          if jq -e --arg tag "$tag" 'flatten | any(.tag_name == $tag)' "$releases" >/dev/null; then
             echo "::error::A release or draft already exists for the tag; refusing to replace it."
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" "$deb" SHA256SUMS.txt BUILD-PROVENANCE.txt \
+          if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+            # GET matching-refs returns an empty array for an unused name; API
+            # failures cannot be mistaken for absence. POST is create-only, no force.
+            requested_ref="refs/tags/$tag"
+            gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
+              jq -e --arg ref "$requested_ref" 'type == "array" and (any(.ref == $ref) | not)' >/dev/null
+            created="$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$requested_ref" -f sha="$INTENT_SOURCE")"
+            jq -e --arg ref "$requested_ref" --arg sha "$INTENT_SOURCE" '.ref == $ref and .object.type == "commit" and .object.sha == $sha' <<<"$created" >/dev/null
+          fi
+          gh release create "$tag" "$deb" SHA256SUMS.txt BUILD-PROVENANCE.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false \
             --title "Enumu $version (Linux x64)" \
             --notes "Debian package installed and native workspace rendered on Ubuntu 22.04 x86_64. No other platform installers are included. SHA256SUMS.txt is an integrity checksum, not a code-signing certificate."
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$releases"
-          release_id="$(jq -er --arg tag "$GITHUB_REF_NAME" 'flatten | map(select(.tag_name == $tag and .draft)) | if length == 1 then .[0].id else error("expected one matching draft") end' "$releases")"
+          release_id="$(jq -er --arg tag "$tag" 'flatten | map(select(.tag_name == $tag and .draft)) | if length == 1 then .[0].id else error("expected one matching draft") end' "$releases")"
           assets="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100")"
           jq -e 'flatten | length == 3' <<<"$assets" >/dev/null
           remote="$(mktemp -d)"
@@ -218,5 +293,9 @@ jobs:
             gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > "$remote/$file"
             cmp "$file" "$remote/$file"
           done
+          if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" |
+              jq -e --arg ref "refs/tags/$tag" --arg sha "$INTENT_SOURCE" '.ref == $ref and .object.type == "commit" and .object.sha == $sha' >/dev/null
+          fi
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false -f make_latest=true \
             --jq '{tag: .tag_name, draft: .draft, url: .html_url}'
