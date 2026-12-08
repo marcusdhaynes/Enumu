@@ -1,0 +1,133 @@
+name: Publish qualified Enumu Linux installer
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency:
+  group: enumu-linux-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.repository == 'marcusdhaynes/Enumu' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    env:
+      VITE_BUILD_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify the tag is a deliberate release from main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          node --input-type=module - <<'JS'
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          const version = process.env.GITHUB_REF_NAME.slice(1);
+          const npm = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const config = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8'));
+          const cargo = fs.readFileSync('src-tauri/Cargo.toml', 'utf8');
+          const pkg = cargo.split('[package]')[1]?.split('\n[')[0];
+          assert.equal(npm.version, version, 'package.json version');
+          assert.equal(config.version, version, 'Tauri config version');
+          assert.equal(pkg?.match(/^version\s*=\s*"([^"]+)"/m)?.[1], version, 'Rust package version');
+          assert.equal(config.identifier, 'com.somniel.enumu', 'App identity');
+          JS
+      - name: Install Debian build and display dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev xvfb xauth xdotool
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm install --no-audit --no-fund
+      - run: npm run check
+      - run: npm run tauri icon src-tauri/icons/icon.svg
+      - run: npm run tauri build -- --bundles deb
+      - name: Install and smoke-test the exact release candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          deb="src-tauri/target/release/bundle/deb/Enumu_${version}_amd64.deb"
+          test -s "$deb"
+          test "$(dpkg-deb -f "$deb" Package)" = enumu
+          test "$(dpkg-deb -f "$deb" Version)" = "$version"
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          sudo apt-get install -y "./$deb"
+          xvfb-run -a dbus-run-session -- bash -euo pipefail <<'SMOKE'
+          export XDG_DATA_HOME="$(mktemp -d)"
+          export XDG_CONFIG_HOME="$(mktemp -d)"
+          export XDG_CACHE_HOME="$(mktemp -d)"
+          enumu >/tmp/enumu-package-launch.log 2>&1 &
+          app_pid=$!
+          cleanup() {
+            kill "$app_pid" 2>/dev/null || true
+            wait "$app_pid" 2>/dev/null || true
+            cat /tmp/enumu-package-launch.log
+          }
+          trap cleanup EXIT
+          timeout 30s xdotool search --sync --onlyvisible --name '^Enumu$'
+          kill -0 "$app_pid"
+          SMOKE
+          mkdir release
+          cp "$deb" release/
+          (cd release && sha256sum "$(basename "$deb")" > SHA256SUMS.txt)
+          {
+            printf 'Tag: %s\nCommit: %s\nRun: %s/%s/actions/runs/%s\n' \
+              "$GITHUB_REF_NAME" "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf 'Qualifier: Ubuntu 22.04 x86_64, Debian package installed and app window observed\n'
+            rustc --version
+            node --version
+            sha256sum package-lock.json src-tauri/Cargo.lock
+          } > release/BUILD-PROVENANCE.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enumu-linux-qualified-release
+          path: release/
+          if-no-files-found: error
+  publish:
+    if: github.repository == 'marcusdhaynes/Enumu' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: qualify
+    runs-on: ubuntu-22.04
+    timeout-minutes: 7
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: enumu-linux-qualified-release
+          path: release
+      - name: Verify staged bytes before making the release public
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          cd release
+          version="${GITHUB_REF_NAME#v}"
+          deb="Enumu_${version}_amd64.deb"
+          test -s "$deb"
+          test -s BUILD-PROVENANCE.txt
+          sha256sum --check --strict SHA256SUMS.txt
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::A release already exists for the tag; refusing to replace its assets."
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" "$deb" SHA256SUMS.txt BUILD-PROVENANCE.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false \
+            --title "Enumu $version (Linux x64)" \
+            --notes "Debian package installed and launched on Ubuntu 22.04 x86_64. No other platform installers are included. SHA256SUMS.txt is an integrity checksum, not a code-signing certificate."
+          remote="$(mktemp -d)"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$remote" \
+            --pattern "$deb" --pattern SHA256SUMS.txt --pattern BUILD-PROVENANCE.txt
+          for file in "$deb" SHA256SUMS.txt BUILD-PROVENANCE.txt; do cmp "$file" "$remote/$file"; done
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
