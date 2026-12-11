@@ -47,5 +47,7 @@ jobs:
             adb shell svc data disable
             adb install android-preview/app/build/outputs/apk/debug/app-debug.apk
             adb install android-preview/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+            adb shell 'mkdir -p /sdcard/Download/EnumuFixture && printf safe-enumu-fixture > /sdcard/Download/EnumuFixture/axo-fixture.txt'
             adb shell am instrument -w com.somniel.enumu.preview.test/androidx.test.runner.AndroidJUnitRunner | tee /tmp/android-preview-proof.txt
-            grep -F 'OK (1 test)' /tmp/android-preview-proof.txt
+            grep -F 'OK (2 tests)' /tmp/android-preview-proof.txt
+            adb shell 'test ! -e /sdcard/Download/EnumuFixture/axo-fixture.txt && test "$(cat "/sdcard/Download/EnumuFixture/Batch axo-fixture.txt")" = safe-enumu-fixture'
