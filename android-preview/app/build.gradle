@@ -1,8 +1,13 @@
 plugins { id 'com.android.application' version '8.7.3' }
+// Every published update must use a strictly increasing versionCode.
+def candidateId = providers.gradleProperty('somnielCandidateId').orElse('com.somniel.enumu.preview').get()
+def candidateVersion = providers.gradleProperty('somnielCandidateVersion').orElse('1').get()
+if (!(candidateId in ['com.somniel.enumu.preview', 'com.somniel.enumu.android', 'com.somniel.enumu.android.fixture'])) throw new GradleException('Unexpected application ID')
+if (!(candidateVersion ==~ /[0-9]{1,10}/) || candidateVersion.toLong() < 1 || candidateVersion.toLong() > 2100000000L) throw new GradleException('Invalid incrementing APK versionCode')
 android {
  namespace 'com.somniel.enumu.preview'
  compileSdk 35
- defaultConfig { applicationId 'com.somniel.enumu.preview'; minSdk 26; targetSdk 34; versionCode 1; versionName '0.1-preview'; testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner' }
+ defaultConfig { applicationId candidateId; minSdk 26; targetSdk 35; versionCode candidateVersion.toInteger(); versionName "0.1.${candidateVersion}"; testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner' }
  compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }
 dependencies {

@@ -1,0 +1,101 @@
+name: Durable Android baseline qualification and fail-closed candidate
+on:
+  push:
+    branches: ['verify/durable-android-baseline']
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: 'Explicit durable-channel APK version code'
+        required: false
+        type: string
+      sign_candidate:
+        description: 'Use approved existing app-scoped signing identity; creates a test artifact only'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Build same-ID versions with the disposable runner test signer
+        env:
+          FIXTURE_ID: 'com.somniel.enumu.android.fixture'
+        run: |
+          set -euo pipefail
+          mkdir -p fixtures
+          for code in 100 101; do
+            gradle -p android-preview assembleDebug --no-daemon "-PsomnielCandidateId=$FIXTURE_ID" "-PsomnielCandidateVersion=$code"
+            cp android-preview/app/build/outputs/apk/debug/app-debug.apk "fixtures/$code.apk"
+          done
+          ANDROID_PACKAGE_ID="$FIXTURE_ID" bash android-preview/verify-apk-pair.sh fixtures/100.apk 100 fixtures/101.apk 101
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Verify baseline and v2 install and app-private marker retention
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          script: bash android-preview/upgrade-fixture.sh 'com.somniel.enumu.android.fixture' 'com.somniel.enumu.preview.MainActivity'
+  signed-candidate:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.sign_candidate
+    needs: fixture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Validate signing inputs before candidate build
+        env:
+          APK_CODE: ${{ inputs.version_code }}
+          CERT_SHA256: ${{ vars.ENUMU_ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          [[ "$APK_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( APK_CODE >= 1000 && APK_CODE <= 2100000000 ))
+          [[ "$CERT_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$CERT_SHA256" != 'b6e9691208ac218aa59fefd7a8fd44ed3c31ef3b8cfa51df8a54c1e6c160a0a2' ]]
+          gradle -p android-preview assembleRelease --no-daemon '-PsomnielCandidateId=com.somniel.enumu.android' "-PsomnielCandidateVersion=$APK_CODE"
+      - name: Sign only when approved stable identity matches its pin
+        env:
+          APK_CODE: ${{ inputs.version_code }}
+          CERT_SHA256: ${{ vars.ENUMU_ANDROID_CERT_SHA256 }}
+          KEY_ALIAS: ${{ vars.ENUMU_ANDROID_KEY_ALIAS }}
+          KEYSTORE_B64: ${{ secrets.ENUMU_ANDROID_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.ENUMU_ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ENUMU_ANDROID_KEY_PASSWORD }}
+        run: bash android-preview/sign-candidate.sh 'com.somniel.enumu.android' 'Enumu'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Enumu-Android-Signed-Candidate
+          path: signed-candidate/*
+          if-no-files-found: error
