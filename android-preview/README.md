@@ -1,0 +1,3 @@
+# Enumu native Android feasibility preview
+
+This separate preview implements one existing Enumu renaming workflow (prefix files; preserve extensions) using a user-selected Android Storage Access Framework folder. It requests no broad or network permission, does not recurse, confirms every preview, and does not reuse the desktop raw-path adapter. Filename collision checks occur before writes and revalidate against the current folder on Apply. No undo guarantee exists for a provider that partially applies a batch. Picker/provider operations need integration testing on the user's Android provider before promotion. This does not add a production updater.
