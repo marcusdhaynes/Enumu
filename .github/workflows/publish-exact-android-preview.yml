@@ -1,0 +1,36 @@
+name: Publish exact Android preview
+on:
+  push:
+    branches: [publish/verified-preview-20261211]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  promote:
+    if: github.repository == 'marcusdhaynes/Enumu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SRC: f5b4aec4f2df5bc1ca048f16149c629deed3da39
+      RUN: "48792164432"
+      ARTIFACT: "16526286381"
+      INNER: app-debug.apk
+      FILE: Enumu-Android-Prefix-Preview.apk
+      EXPECT: 37402af325d966f243f0e531881f8669efc64b0127f0b58d7de32dbff0cd3e7e
+      TAG: preview-apk-20261211-f5b4aec4f2
+    steps:
+      - name: Publish only the qualified bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          test "$(gh api "repos/$repo/actions/runs/$RUN" --jq .head_sha)" = "$SRC"
+          test "$(gh api "repos/$repo/actions/runs/$RUN" --jq .conclusion)" = success
+          test "$(gh api "repos/$repo/actions/artifacts/$ARTIFACT" --jq .workflow_run.id)" = "$RUN"
+          gh api "repos/$repo/actions/artifacts/$ARTIFACT/zip" > candidate.zip
+          test "$(zipinfo -1 candidate.zip | grep -Fxc "$INNER")" = 1
+          unzip -p candidate.zip "$INNER" > "$FILE"
+          printf '%s  %s\n' "$EXPECT" "$FILE" | sha256sum --check --strict
+          printf '%s  %s\n' "$EXPECT" "$FILE" > SHA256SUMS.txt
+          gh release create "$TAG" "$FILE" SHA256SUMS.txt -R "$repo" --target "$SRC" --prerelease --latest=false --title "Android preview (December 11, 2026)" --notes "Separately installable Android preview (com.somniel.enumu.preview). Not a Play Store or in-place update build. Native prefix-only filename tool. Android system folder grant, one-file preview and confirmed rename, collision behavior and exact post-rename bytes verified with synthetic files. Does not provide full desktop feature parity. Exact qualification: https://github.com/$repo/actions/runs/$RUN . SHA-256: $EXPECT."
