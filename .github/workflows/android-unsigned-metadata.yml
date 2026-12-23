@@ -1,0 +1,48 @@
+name: Enumu unsigned release metadata qualification (no keys)
+on:
+  push:
+    branches: [verify/android-release-unsigned-metadata]
+    paths: ['.github/workflows/android-unsigned-metadata.yml','android-preview/**']
+permissions:
+  contents: read
+jobs:
+  unsigned-metadata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Assemble exact durable application ID without a signing key
+        run: |
+          set -euo pipefail
+          gradle -p android-preview assembleRelease --no-daemon '-PsomnielCandidateId=com.somniel.enumu.android' '-PsomnielCandidateVersion=1000'
+          apk=android-preview/app/build/outputs/apk/release/app-release-unsigned.apk
+          test -s "$apk"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          mkdir -p release-metadata
+          "$tools/aapt" dump badging "$apk" > release-metadata/badging.txt
+          "$tools/aapt" dump permissions "$apk" > release-metadata/permissions.txt
+          grep -F "package: name='com.somniel.enumu.android' versionCode='1000'" release-metadata/badging.txt
+          grep -F "sdkVersion:'26'" release-metadata/badging.txt
+          grep -F "targetSdkVersion:'35'" release-metadata/badging.txt
+          ! grep -q '^application-debuggable' release-metadata/badging.txt
+          ! grep -q 'uses-permission' release-metadata/permissions.txt
+          if "$tools/apksigner" verify "$apk"; then echo "Unexpected signer: this workflow must not use any keys"; exit 1; fi
+          sha256sum "$apk" > release-metadata/unsigned-source-sha256.txt
+          echo "UNSIGNED metadata only; not installable and never publish" > release-metadata/STATUS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Enumu-unsigned-release-METADATA-ONLY
+          path: release-metadata/*
+          if-no-files-found: error
