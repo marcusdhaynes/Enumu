@@ -1,0 +1,17 @@
+name: Enumu owner custody signing policy fixture (no keys)
+on:
+  push:
+    branches: [verify/android-owner-custody-qualification-20261224]
+    paths: ['android-preview/**','.github/workflows/android-owner-custody-fixture.yml']
+permissions:
+  contents: read
+jobs:
+  credential-free:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - run: bash -n android-preview/sign-candidate.sh android-preview/signing-policy.sh android-preview/signing-policy-fixture.sh
+      - run: bash android-preview/signing-policy-fixture.sh com.somniel.enumu.android
